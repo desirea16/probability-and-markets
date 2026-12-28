@@ -1,17 +1,33 @@
-from src.dice_game import decide_action, exact_ev_sum_ge_8, simulate_ev_sum_ge_8
+import pytest
+
+from src.dice_game import (
+    DEFAULT_BETS,
+    BetSpec,
+    choose_best_action,
+    exact_ev,
+    simulate_ev,
+)
 
 
-def test_exact_ev_matches_hand_calculation():
-    assert abs(exact_ev_sum_ge_8(win_profit=1.5, loss_amount=1.0) - (0.50 / 12)) < 1e-9
-
-
-def test_simulation_converges_to_exact_ev():
-    exact = exact_ev_sum_ge_8(win_profit=1.5, loss_amount=1.0)
-    sim = simulate_ev_sum_ge_8(n_trials=200_000, win_profit=1.5, loss_amount=1.0, seed=42)
+@pytest.mark.parametrize("bet_name", ["high", "low", "seven"])
+def test_simulation_matches_exact_ev(bet_name):
+    spec = DEFAULT_BETS[bet_name]
+    exact = exact_ev(spec)
+    sim = simulate_ev(spec, n_trials=200_000, seed=42)
     assert abs(sim - exact) < 0.02
 
 
-def test_decide_action_thresholds():
-    assert decide_action(0.05) == "BET"
-    assert decide_action(0.0) == "FOLD"
-    assert decide_action(-0.1) == "FOLD"
+def test_folds_when_all_bets_have_negative_ev():
+    unfair_bets = {
+        "high": BetSpec(name="high", win_profit=0.5, loss_amount=1.0),
+        "low": BetSpec(name="low", win_profit=0.5, loss_amount=1.0),
+        "seven": BetSpec(name="seven", win_profit=2.0, loss_amount=1.0),
+    }
+    action, _ = choose_best_action(unfair_bets, min_ev=0.01, n_trials=50_000, seed=42)
+    assert action == "FOLD"
+
+
+def test_unknown_bet_raises():
+    bad_bet = BetSpec(name="eleven", win_profit=5.0, loss_amount=1.0)
+    with pytest.raises(ValueError):
+        simulate_ev(bad_bet, n_trials=100)
