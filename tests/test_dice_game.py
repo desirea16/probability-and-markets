@@ -31,3 +31,15 @@ def test_unknown_bet_raises():
     bad_bet = BetSpec(name="eleven", win_profit=5.0, loss_amount=1.0)
     with pytest.raises(ValueError):
         simulate_ev(bad_bet, n_trials=100)
+
+
+def test_folds_when_loss_exceeds_bankroll_risk_limit():
+    action, ev = choose_best_action(
+        DEFAULT_BETS,
+        bankroll=5.0,
+        max_risk_fraction=0.10,
+        n_trials=20_000,
+        seed=42,
+    )
+    assert action == "FOLD"
+    assert ev == 0.0

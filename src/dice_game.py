@@ -61,25 +61,33 @@ def simulate_ev(
 
 def choose_best_action(
     bets: dict[str, BetSpec],
+    bankroll: float = 100.0,
+    max_risk_fraction: float = 0.10,
     min_ev: float = 0.01,
     n_trials: int = 100_000,
     seed: int = 42,
 ) -> tuple[str, float]:
     """
-    Estimate EV for each bet and pick the best one above min_ev.
-    Returns (action, best_ev), where action is 'FOLD' or 'BET:<name>'.
+    Estimate EV for affordable bets within bankroll risk limits and pick the best
+    one above min_ev. Returns (action, best_ev), where action is 'FOLD' or 'BET:<name>'.
     """
+    if bankroll <= 0 or not (0.0 < max_risk_fraction <= 1.0):
+        return "FOLD", 0.0
+
+    max_allowed_loss = bankroll * max_risk_fraction
     best_name: str | None = None
     best_ev = float("-inf")
 
     for i, (name, spec) in enumerate(bets.items()):
+        if spec.loss_amount > max_allowed_loss:
+            continue
         est_ev = simulate_ev(spec, n_trials=n_trials, seed=seed + i)
         if est_ev > best_ev:
             best_ev = est_ev
             best_name = name
 
     if best_name is None or best_ev <= min_ev:
-        return "FOLD", max(best_ev, 0.0) if best_ev != float("-inf") else 0.0
+        return "FOLD", 0.0
 
     return f"BET:{best_name}", best_ev
 
@@ -90,5 +98,8 @@ if __name__ == "__main__":
         sim = simulate_ev(spec)
         print(f"{name:6s} | Exact EV: £{ex:+.4f} | Sim EV: £{sim:+.4f}")
 
-    action, ev = choose_best_action(DEFAULT_BETS, min_ev=0.01)
-    print(f"Chosen action: {action} (EV = £{ev:+.4f})")
+    action, ev = choose_best_action(DEFAULT_BETS, bankroll=100.0, max_risk_fraction=0.10)
+    print(f"Chosen action (£100 bankroll): {action} (EV = £{ev:+.4f})")
+
+    small_action, small_ev = choose_best_action(DEFAULT_BETS, bankroll=5.0, max_risk_fraction=0.10)
+    print(f"Chosen action (£5 bankroll):   {small_action} (EV = £{small_ev:+.4f})")
