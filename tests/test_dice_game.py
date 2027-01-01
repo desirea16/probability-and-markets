@@ -1,45 +1,45 @@
 import pytest
 
 from src.dice_game import (
-    DEFAULT_BETS,
+    BETS,
+    FOLD,
     BetSpec,
-    choose_best_action,
-    exact_ev,
-    simulate_ev,
+    choose_action,
+    exact_edge,
+    get_bet,
+    simulate_edge,
 )
 
 
+def test_exact_edge_matches_hand_calculation():
+    seven_bet = get_bet("seven")
+    assert abs(seven_bet.win_prob - (6 / 36)) < 1e-12
+    assert abs(exact_edge(seven_bet) - (1 / 12)) < 1e-12
+
+
 @pytest.mark.parametrize("bet_name", ["high", "low", "seven"])
-def test_simulation_matches_exact_ev(bet_name):
-    spec = DEFAULT_BETS[bet_name]
-    exact = exact_ev(spec)
-    sim = simulate_ev(spec, n_trials=200_000, seed=42)
-    assert abs(sim - exact) < 0.02
+def test_simulation_agrees_with_exact_edge_within_standard_errors(bet_name):
+    bet = get_bet(bet_name)
+    mc_mean, mc_se = simulate_edge(bet, n_trials=100_000, seed=42)
+    assert abs(mc_mean - exact_edge(bet)) < 4 * mc_se
 
 
-def test_folds_when_all_bets_have_negative_ev():
+def test_folds_when_all_bets_have_negative_edge():
     unfair_bets = {
-        "high": BetSpec(name="high", win_profit=0.5, loss_amount=1.0),
-        "low": BetSpec(name="low", win_profit=0.5, loss_amount=1.0),
-        "seven": BetSpec(name="seven", win_profit=2.0, loss_amount=1.0),
+        "high": BetSpec("high", lambda t: t >= 8, payout=0.5),
+        "low": BetSpec("low", lambda t: t <= 6, payout=0.5),
+        "seven": BetSpec("seven", lambda t: t == 7, payout=2.0),
     }
-    action, _ = choose_best_action(unfair_bets, min_ev=0.01, n_trials=50_000, seed=42)
-    assert action == "FOLD"
+    decision = choose_action(unfair_bets, bankroll=100.0, min_edge=0.01)
+    assert decision == FOLD
+    assert decision.action == "FOLD"
+
+
+def test_folds_when_bankroll_is_zero_or_negative():
+    assert choose_action(BETS, bankroll=0.0) == FOLD
+    assert choose_action(BETS, bankroll=-10.0) == FOLD
 
 
 def test_unknown_bet_raises():
-    bad_bet = BetSpec(name="eleven", win_profit=5.0, loss_amount=1.0)
     with pytest.raises(ValueError):
-        simulate_ev(bad_bet, n_trials=100)
-
-
-def test_folds_when_loss_exceeds_bankroll_risk_limit():
-    action, ev = choose_best_action(
-        DEFAULT_BETS,
-        bankroll=5.0,
-        max_risk_fraction=0.10,
-        n_trials=20_000,
-        seed=42,
-    )
-    assert action == "FOLD"
-    assert ev == 0.0
+        get_bet("eleven")
