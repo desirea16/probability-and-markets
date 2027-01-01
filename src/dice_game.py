@@ -1,105 +1,135 @@
-from dataclasses import dataclass
+"""Dice betting game: exact EV, Monte Carlo EV, Kelly sizing and a bet-or-fold policy.
+
+Two fair six-sided dice are rolled. Each bet wins on some set of totals and pays
+`payout` profit per £1 staked; a losing bet loses the £1 staked.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from itertools import product
+from typing import Callable, Mapping
+
 import numpy as np
+
+# The 36 equally likely (die1, die2) outcomes, reduced to their totals.
+ALL_TOTALS = [a + b for a, b in product(range(1, 7), repeat=2)]
 
 
 @dataclass(frozen=True)
 class BetSpec:
+    """A bet: which totals win, and the profit per £1 staked when it wins."""
+
     name: str
-    win_profit: float
-    loss_amount: float = 1.0
+    wins: Callable[[int], bool]
+    payout: float
+    win_prob: float = field(init=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self.payout <= 0:
+            raise ValueError("payout must be positive")
+        # Exact probability by enumerating all 36 outcomes (no hard-coded numbers).
+        p = sum(self.wins(t) for t in ALL_TOTALS) / len(ALL_TOTALS)
+        object.__setattr__(self, "win_prob", p)
+
+    @property
+    def edge(self) -> float:
+        """Exact expected profit per £1 staked: p*payout - (1-p)*1."""
+        return self.win_prob * self.payout - (1.0 - self.win_prob)
+
+    @property
+    def kelly(self) -> float:
+        """Full Kelly fraction of bankroll to stake (0 if the bet has no edge)."""
+        p, b = self.win_prob, self.payout
+        return max(0.0, (p * b - (1.0 - p)) / b)
 
 
-DEFAULT_BETS: dict[str, BetSpec] = {
-    "high": BetSpec(name="high", win_profit=1.5, loss_amount=1.0),    # sum >= 8 (15/36)
-    "low": BetSpec(name="low", win_profit=1.5, loss_amount=1.0),      # sum <= 6 (15/36)
-    "seven": BetSpec(name="seven", win_profit=5.5, loss_amount=1.0),  # sum == 7 (6/36)
+# Payouts are set so that high/low have a house edge and "seven" has a player edge,
+# so the bot actually has to choose (and can end up folding).
+BETS: dict[str, BetSpec] = {
+    "high": BetSpec("high", lambda t: t >= 8, payout=1.0),    # 15/36 to win
+    "low": BetSpec("low", lambda t: t <= 6, payout=1.0),      # 15/36 to win
+    "seven": BetSpec("seven", lambda t: t == 7, payout=5.5),  # 6/36 to win
 }
 
 
-def _win_mask(die1: np.ndarray, die2: np.ndarray, bet_name: str) -> np.ndarray:
-    total = die1 + die2
-    if bet_name == "high":
-        return total >= 8
-    if bet_name == "low":
-        return total <= 6
-    if bet_name == "seven":
-        return total == 7
-    raise ValueError(f"Unknown bet type: {bet_name}")
+def get_bet(name: str, bets: Mapping[str, BetSpec] = BETS) -> BetSpec:
+    """Look up a bet by name, raising a clear error for unknown names."""
+    try:
+        return bets[name]
+    except KeyError:
+        raise ValueError(f"Unknown bet type: {name!r}") from None
 
 
-def exact_win_probability(bet_name: str) -> float:
-    """Exact probability of winning for two fair six-sided dice."""
-    if bet_name in ("high", "low"):
-        return 15 / 36
-    if bet_name == "seven":
-        return 6 / 36
-    raise ValueError(f"Unknown bet type: {bet_name}")
+def exact_edge(bet: BetSpec) -> float:
+    """Exact expected profit per £1 staked."""
+    return bet.edge
 
 
-def exact_ev(bet: BetSpec) -> float:
-    """Exact expected net profit per round for a given bet."""
-    p_win = exact_win_probability(bet.name)
-    p_lose = 1.0 - p_win
-    return p_win * bet.win_profit - p_lose * bet.loss_amount
+def simulate_edge(bet: BetSpec, n_trials: int = 100_000, seed: int = 42) -> tuple[float, float]:
+    """Monte Carlo estimate of the edge per £1 staked.
 
-
-def simulate_ev(
-    bet: BetSpec,
-    n_trials: int = 100_000,
-    seed: int = 42,
-) -> float:
-    """Monte Carlo estimate of expected net profit for a given bet."""
-    if n_trials <= 0:
-        raise ValueError("n_trials must be positive")
+    Returns (mean, standard_error). The standard error shrinks like 1/sqrt(n_trials).
+    """
+    if n_trials < 2:
+        raise ValueError("n_trials must be at least 2")
     rng = np.random.default_rng(seed)
-    die1 = rng.integers(1, 7, size=n_trials)
-    die2 = rng.integers(1, 7, size=n_trials)
-    won = _win_mask(die1, die2, bet.name)
-    payoffs = np.where(won, bet.win_profit, -bet.loss_amount)
-    return float(np.mean(payoffs))
+    totals = rng.integers(1, 7, size=n_trials) + rng.integers(1, 7, size=n_trials)
+    wins_table = np.array([bet.wins(t) for t in range(13)])  # index = dice total
+    pnl = np.where(wins_table[totals], bet.payout, -1.0)
+    return float(pnl.mean()), float(pnl.std(ddof=1) / np.sqrt(n_trials))
 
 
-def choose_best_action(
-    bets: dict[str, BetSpec],
-    bankroll: float = 100.0,
+@dataclass(frozen=True)
+class Decision:
+    """The bot's choice for one round: a bet and a stake in £, or fold."""
+
+    bet: BetSpec | None
+    stake: float = 0.0
+    edge: float = 0.0
+
+    @property
+    def action(self) -> str:
+        return "FOLD" if self.bet is None else f"BET:{self.bet.name}"
+
+
+FOLD = Decision(bet=None)
+
+
+def choose_action(
+    bets: Mapping[str, BetSpec],
+    bankroll: float,
     max_risk_fraction: float = 0.10,
-    min_ev: float = 0.01,
-    n_trials: int = 100_000,
-    seed: int = 42,
-) -> tuple[str, float]:
-    """
-    Estimate EV for affordable bets within bankroll risk limits and pick the best
-    one above min_ev. Returns (action, best_ev), where action is 'FOLD' or 'BET:<name>'.
-    """
-    if bankroll <= 0 or not (0.0 < max_risk_fraction <= 1.0):
-        return "FOLD", 0.0
+    min_edge: float = 0.01,
+    kelly_multiplier: float = 0.5,
+) -> Decision:
+    """Pick the bet with the highest exact edge above `min_edge`, or fold.
 
-    max_allowed_loss = bankroll * max_risk_fraction
-    best_name: str | None = None
-    best_ev = float("-inf")
+    Stake = kelly_multiplier * Kelly fraction * bankroll, capped at
+    max_risk_fraction * bankroll. Uses exact edges (Monte Carlo is noisy).
+    """
+    if not (0.0 < max_risk_fraction <= 1.0):
+        raise ValueError("max_risk_fraction must be in (0, 1]")
+    if kelly_multiplier <= 0:
+        raise ValueError("kelly_multiplier must be positive")
+    if bankroll <= 0:
+        return FOLD
 
-    for i, (name, spec) in enumerate(bets.items()):
-        if spec.loss_amount > max_allowed_loss:
+    best: Decision = FOLD
+    for bet in bets.values():
+        if bet.edge <= min_edge:
             continue
-        est_ev = simulate_ev(spec, n_trials=n_trials, seed=seed + i)
-        if est_ev > best_ev:
-            best_ev = est_ev
-            best_name = name
-
-    if best_name is None or best_ev <= min_ev:
-        return "FOLD", 0.0
-
-    return f"BET:{best_name}", best_ev
+        fraction = min(kelly_multiplier * bet.kelly, max_risk_fraction)
+        stake = bankroll * fraction
+        if stake > 0 and (best.bet is None or bet.edge > best.edge):
+            best = Decision(bet=bet, stake=stake, edge=bet.edge)
+    return best
 
 
 if __name__ == "__main__":
-    for name, spec in DEFAULT_BETS.items():
-        ex = exact_ev(spec)
-        sim = simulate_ev(spec)
-        print(f"{name:6s} | Exact EV: £{ex:+.4f} | Sim EV: £{sim:+.4f}")
-
-    action, ev = choose_best_action(DEFAULT_BETS, bankroll=100.0, max_risk_fraction=0.10)
-    print(f"Chosen action (£100 bankroll): {action} (EV = £{ev:+.4f})")
-
-    small_action, small_ev = choose_best_action(DEFAULT_BETS, bankroll=5.0, max_risk_fraction=0.10)
-    print(f"Chosen action (£5 bankroll):   {small_action} (EV = £{small_ev:+.4f})")
+    print(f"{'bet':6s} {'P(win)':>8s} {'exact edge':>11s} {'MC edge':>9s} {'MC s.e.':>8s}")
+    for bet in BETS.values():
+        mc, se = simulate_edge(bet)
+        print(f"{bet.name:6s} {bet.win_prob:8.4f} {bet.edge:+11.4f} {mc:+9.4f} {se:8.4f}")
+    for bankroll in (100.0, 5.0):
+        d = choose_action(BETS, bankroll)
+        print(f"Bankroll £{bankroll:>6.2f}: {d.action}, stake £{d.stake:.2f}, edge {d.edge:+.4f}/£1")
